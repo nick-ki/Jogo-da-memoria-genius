@@ -1,0 +1,345 @@
+// CÓDIGO DAS CORES (2 bits):  00 vermelho, 01 verde, 10 azul, 11 amarelo
+
+#include <Arduino.h>
+
+//  PINOS
+
+const uint8_t PIN_LED[4]   = {16, 17, 18, 19};
+const uint8_t PIN_BOTAO[5] = {32, 33, 21, 22, 23};  
+const uint8_t PIN_BUZZER   = 27;
+const uint8_t PIN_POT      = 34;
+
+const uint8_t NIVEL_MAXIMO = 15;// vence ao completar 15 cores (máx. 15)
+const uint8_t LARGURA = 4;// contadores/somador de 4 bits (0..15)
+const uint8_t MASCARA_N = 0b1111;// máscara de 4 bits
+const uint8_t MEM_TAM = 16;// RAM de 16 posições x 2 bits
+
+//  Flip-flops e latch (equações características)
+
+static inline uint8_t ff_d(uint8_t q, uint8_t d) { (void)q; return d; }// Q+ = D
+static inline uint8_t ff_t(uint8_t q, uint8_t t) { return q ^ t; }// Q+ = T xor Q
+static inline uint8_t ff_jk(uint8_t q, uint8_t j, uint8_t k){ return (j & ~q) | (~k & q); }// Q+ = J.Q' + K'.Q
+static inline uint8_t latch_sr(uint8_t q, uint8_t s, uint8_t r) { return s | (~r & q); }// Q+ = S + R'.Q
+
+static inline uint8_t bitv(uint16_t x, uint8_t i) { return (x >> i) & 1; }
+
+//------------------------------------------------------------------------------------------------------------
+// Circuitos combinacionais
+
+// Somador completo: S = A xor B xor Cin ; Cout = A.B + Cin.(A xor B)
+static inline void somador_completo(uint8_t a, uint8_t b, uint8_t cin,
+                                    uint8_t &s, uint8_t &cout) {
+  s    = a ^ b ^ cin;
+  cout = (a & b) | (cin & (a ^ b));
+}
+
+// Somador de 4 bits (ripple-carry): 4 somadores completos em cascata
+uint8_t somaN(uint8_t a, uint8_t b, uint8_t cin) {
+  uint8_t r = 0, c = cin & 1;
+  for (uint8_t i = 0; i < LARGURA; i++) {
+    uint8_t s;
+    somador_completo(bitv(a, i), bitv(b, i), c, s, c);
+    r |= s << i;
+  }
+  return r & MASCARA_N;
+}
+
+uint8_t incN(uint8_t a) { return somaN(a, 0, 1); }      
+uint8_t subN(uint8_t a, uint8_t b) { return somaN(a, (~b) & MASCARA_N, 1); } 
+
+// Comparadores de igualdade (XNOR + AND, ou NOR dos XOR)
+uint8_t igual2(uint8_t a, uint8_t b) {
+  uint8_t x = ~(a ^ b);
+  return bitv(x, 1) & bitv(x, 0);
+}
+uint8_t igualN(uint8_t a, uint8_t b) { // 4 bits: NOR dos 4 XOR
+  uint8_t z = (a ^ b) & MASCARA_N;
+  return (~(bitv(z, 0) | bitv(z, 1) | bitv(z, 2) | bitv(z, 3))) & 1;
+}
+uint8_t igual16(uint16_t a, uint16_t b) {
+  return ((a ^ b) == 0) ? 1 : 0;
+}
+
+// Codificador de prioridade 4:2 (B3 tem a maior prioridade)
+void codificador4_2(uint8_t b, uint8_t &y, uint8_t &v) {
+  uint8_t b0 = bitv(b, 0), b1 = bitv(b, 1), b2 = bitv(b, 2), b3 = bitv(b, 3);
+  uint8_t y1 = b3 | b2;
+  uint8_t y0 = b3 | ((~b2 & 1) & b1);
+  y = (y1 << 1) | y0;
+  v = b3 | b2 | b1 | b0;
+}
+
+// Decodificador 2:4 com habilitação (enable): código da cor -> 1 LED aceso
+uint8_t decod2_4(uint8_t c, uint8_t en) {
+  uint8_t c0 = bitv(c, 0), c1 = bitv(c, 1);
+  uint8_t n0 = ~c0 & 1,    n1 = ~c1 & 1;
+  uint8_t l0 = en & n1 & n0;
+  uint8_t l1 = en & n1 & c0;
+  uint8_t l2 = en & c1 & n0;
+  uint8_t l3 = en & c1 & c0;
+  return l0 | (l1 << 1) | (l2 << 2) | (l3 << 3);
+}
+
+// Multiplexador 4:1 (sel de 2 bits escolhe uma de 4 entradas de 16 bits)
+static inline uint16_t mascara(uint8_t b) { return (uint16_t)(0 - b); }  
+uint16_t mux4(uint8_t sel, uint16_t a, uint16_t b, uint16_t c, uint16_t d) {
+  uint8_t s0 = bitv(sel, 0), s1 = bitv(sel, 1);
+  uint8_t n0 = ~s0 & 1,      n1 = ~s1 & 1;
+  return (mascara(n1 & n0) & a) | (mascara(n1 & s0) & b) |
+         (mascara(s1 & n0) & c) | (mascara(s1 & s0) & d);
+}
+
+// Tom de cada cor (Hz): dó, mi, sol, dó oitava
+uint16_t tom_da_cor(uint8_t cor) { return mux4(cor, 262, 330, 392, 523); }
+
+//----------------------------------------------------------------------------------------------------------------
+// Registradores, LFSR e entradas 
+
+// LFSR de 4 bits
+// percorre 15 estados e nunca cai no 0000 (se não começar nele)
+uint8_t lfsr_passo(uint8_t l) {
+  uint8_t fb = bitv(l, 3) ^ bitv(l, 2);
+  return ((l << 1) | fb) & 0b1111;
+}
+
+// Debounce: registrador de deslocamento 
+// Latch SR: liga com 8 amostras 
+// Detector de borda: flip-flop D 
+uint8_t sr_amostras[5], estavel[5], estavel_ant[5];
+
+uint8_t amostra_botoes() { // devolve 1 pulso por aperto
+  uint8_t pulsos = 0;
+  for (uint8_t i = 0; i < 5; i++) {
+    uint8_t apertado = (digitalRead(PIN_BOTAO[i]) == LOW) ? 1 : 0;
+    sr_amostras[i] = (sr_amostras[i] << 1) | apertado;
+    uint8_t S = (sr_amostras[i] == 0b11111111);
+    uint8_t R = (sr_amostras[i] == 0b00000000);
+    estavel[i] = latch_sr(estavel[i], S, R) & 1;
+    uint8_t pulso = estavel[i] & (~estavel_ant[i] & 1);
+    estavel_ant[i] = ff_d(estavel_ant[i], estavel[i]);
+    pulsos |= pulso << i;
+  }
+  return pulsos;
+}
+
+// -------------------------------------------------------------------------------------------------------
+// Estados da máquina
+
+enum : uint8_t {
+  S_INICIO = 0b000, // espera INICIAR, LFSR rodando
+  S_SORTEIA = 0b001, // grava nova cor na memória, sobe o nível
+  S_MOSTRA = 0b010, // mostra a sequência (LED + som)
+  S_ESPERA = 0b011, // espera o jogador apertar um botão
+  S_COMPARA = 0b100, // compara cor apertada x cor da memória
+  S_ACERTO = 0b101, // avança a posição
+  S_ERRO = 0b110, // fim de jogo
+  S_VITORIA = 0b111 // completou todos os níveis
+};
+const char* NOME_ESTADO[8] = {"INICIO", "SORTEIA", "MOSTRA", "ESPERA",
+                              "COMPARA", "ACERTO", "ERRO", "VITORIA"};
+
+// -------------------------------------------------------------------------------------------------------------------------------------
+//  REGISTRADORES DO JOGO
+
+uint8_t estado = S_INICIO; // 3 bits 
+uint8_t fase = 0; // 1 bit: 0 = LED aceso, 1 = LED apagado
+uint8_t nivel = 0; // contador de nível 
+uint8_t pos = 0; // contador de posição/endereço 
+uint8_t cor_reg = 0; // registrador de 2 bits: cor apertada
+uint8_t lfsr = 0b1001;// gerador de cores, 4 bits 
+uint16_t timer= 0; // contador de 16 bits 
+uint16_t tempo_cor = 400; // registrador: tempo de cada cor 
+uint8_t mem[MEM_TAM]; // MEMÓRIA RAM 16 x 2 bits: a sequência de cores
+
+// MUX de constantes: tempo limite de cada estado (em ticks de 1 ms)
+uint16_t limite_tempo(uint8_t e, uint8_t f) {
+  switch (e) {
+    case S_SORTEIA: return 500;
+    case S_MOSTRA:return f ? (tempo_cor >> 1) : tempo_cor;
+    case S_COMPARA:return 150;
+    case S_ERRO: return 1500;
+    case S_VITORIA: return 2500;
+    default: return 0b1111111111111111;// INICIO/ESPERA/ACERTO não esperam por tempo
+  }
+}
+
+//-----------------------------------------------------------------------------------------------
+// Lógica de PRÓXIMO ESTADO
+uint8_t proximo_estado(uint8_t e, uint8_t iniciar, uint8_t v, uint8_t igual,
+                       uint8_t fim_tempo, uint8_t ultima, uint8_t max_nivel,
+                       uint8_t f) {
+  switch (e) {
+    case S_INICIO:return iniciar ? S_SORTEIA : S_INICIO;
+    case S_SORTEIA: return fim_tempo ? S_MOSTRA : S_SORTEIA;
+    case S_MOSTRA: return (f & fim_tempo & ultima) ? S_ESPERA : S_MOSTRA;
+    case S_ESPERA: return v ? S_COMPARA : S_ESPERA;
+    case S_COMPARA: return !igual ? S_ERRO : (fim_tempo ? S_ACERTO : S_COMPARA);
+    case S_ACERTO:return !ultima ? S_ESPERA : (max_nivel ? S_VITORIA : S_SORTEIA);
+    case S_ERRO:return fim_tempo ? S_INICIO : S_ERRO;
+    case S_VITORIA: return fim_tempo ? S_INICIO : S_VITORIA;
+  }
+  return S_INICIO;
+}
+
+// ----------------------------------------------------------------------------------------------
+//  SAÍDAS
+
+static inline void toca(uint16_t f) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  ledcWriteTone(PIN_BUZZER, f);
+#else
+  ledcWriteTone(0, f);
+#endif
+}
+
+void atualiza_saidas() {
+  uint8_t  leds = 0;
+  uint16_t freq = 0;
+
+  switch (estado) {
+    case S_INICIO:                         
+      leds = decod2_4((timer >> 8) & 0b11, 1);
+      break;
+    case S_MOSTRA: {
+      uint8_t c  = mem[pos & MASCARA_N] & 0b11;
+      uint8_t en = (~fase) & 1;               
+      leds = decod2_4(c, en);
+      freq = tom_da_cor(c) & mascara(en);
+      break;
+    }
+    case S_COMPARA:                       
+      leds = decod2_4(cor_reg, 1);
+      freq = tom_da_cor(cor_reg);
+      break;
+    case S_ERRO:                                 
+      if (bitv(timer, 7)) { leds = 0b1111; freq = 110; }
+      break;
+    case S_VITORIA: {                        
+      uint8_t i = (timer >> 6) & 0b11;
+      leds = decod2_4(i, 1);
+      freq = tom_da_cor(i);
+      break;
+    }
+    default:
+      break;
+  }
+
+  static uint8_t  leds_ant = 0b11111111;
+  static uint16_t freq_ant = 0b1111111111111111;
+  if (leds != leds_ant) {
+    for (uint8_t i = 0; i < 4; i++) digitalWrite(PIN_LED[i], bitv(leds, i));
+    leds_ant = leds;
+  }
+  if (freq != freq_ant) {
+    toca(freq);
+    freq_ant = freq;
+  }
+}
+
+// ------------------------------------------------------------------------------
+//  UM "TICK" DE CLOCK (1 ms)
+
+void tick() {
+  // 1) ENTRADAS
+  uint8_t pulsos = amostra_botoes();
+  uint8_t iniciar = bitv(pulsos, 4);
+  uint8_t y, v;
+  codificador4_2(pulsos & 0b1111, y, v);
+
+  // 2) SINAIS COMBINACIONAIS
+  uint8_t primeiro_tick = igual16(timer, 0);
+  uint8_t fim_tempo = igual16(timer, limite_tempo(estado, fase));
+  uint8_t faltam = subN(nivel, pos);  
+  uint8_t ultima = igualN(faltam, 1); 
+  uint8_t max_nivel = igualN(nivel, NIVEL_MAXIMO);
+  uint8_t igual  = igual2(cor_reg, mem[pos & MASCARA_N]);
+
+  uint8_t prox = proximo_estado(estado, iniciar, v, igual, fim_tempo,
+                                ultima, max_nivel, fase);
+
+  // 3) PRÓXIMOS VALORES DOS REGISTRADORES
+  uint8_t  n_nivel = nivel, n_pos = pos, n_cor = cor_reg;
+  uint16_t n_tempo_cor = tempo_cor;
+  uint8_t  t_fase = 0;  
+
+  switch (estado) {
+    case S_INICIO:     
+      n_nivel = 0;
+      n_pos = 0;
+      break;
+    case S_SORTEIA:
+      if (primeiro_tick) {
+        mem[nivel & MASCARA_N] = lfsr & 0b11;            
+        n_nivel = incN(nivel);
+        n_pos = 0;
+        n_tempo_cor = 150 + (analogRead(PIN_POT) >> 3);   
+      }
+      break;
+    case S_MOSTRA:
+      if (fim_tempo) {
+        t_fase = 1;                                      
+        if (fase) n_pos = ultima ? 0 : incN(pos);        
+      }
+      break;
+    case S_ESPERA:
+      if (v) n_cor = y;           
+      break;
+    case S_ACERTO:
+      n_pos = incN(pos);
+      break;
+    default:
+      break;
+  }
+
+  uint8_t zera_timer = (prox != estado) | t_fase;
+  uint16_t n_timer = zera_timer ? 0 : (uint16_t)(timer + 1);
+
+  // 4) BORDA DO CLOCK: todos os registradores atualizam juntos
+  if (prox != estado) {
+    Serial.printf("[%s] nivel=%u\n", NOME_ESTADO[prox], n_nivel);
+  }
+  uint8_t j = prox & 0b111, k = (~prox) & 0b111;                
+  estado = ff_jk(estado, j, k) & 0b111;                   
+  fase = ff_t(fase, t_fase) & 1;                    
+  nivel = n_nivel;
+  pos = n_pos;
+  cor_reg = n_cor & 0b11;
+  tempo_cor = n_tempo_cor;
+  timer = n_timer;
+  lfsr = lfsr_passo(lfsr);                         
+
+  // 5) SAÍDAS
+  atualiza_saidas();
+}
+
+// ----------------------------------------------------------------------------------------
+//  SETUP / LOOP-
+
+void setup() {
+  Serial.begin(115200);
+
+  for (uint8_t i = 0; i < 4; i++) {
+    pinMode(PIN_LED[i], OUTPUT);
+    digitalWrite(PIN_LED[i], LOW);
+  }
+  for (uint8_t i = 0; i < 5; i++) pinMode(PIN_BOTAO[i], INPUT_PULLUP);
+
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  ledcAttach(PIN_BUZZER, 2000, 8);
+#else
+  ledcSetup(0, 2000, 8);
+  ledcAttachPin(PIN_BUZZER, 0);
+#endif
+  toca(0);
+
+  Serial.println("Genius pronto. Aperte INICIAR.");
+}
+
+void loop() {
+  static uint32_t ultimo_ms = 0;
+  uint32_t agora = millis();
+  if (agora != ultimo_ms) {   
+    ultimo_ms = agora;
+    tick();
+  }
+}
