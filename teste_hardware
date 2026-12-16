@@ -1,0 +1,71 @@
+// Aperte cada botão: o LED da cor acende, o buzzer toca um tom
+//Botão Iniciar: acende os 4 LEDs.
+
+#include <Arduino.h>
+
+const uint8_t PIN_LED[4] = {16, 17, 18, 19};
+const uint8_t PIN_BOTAO[5] = {32, 33, 21, 22, 23};
+const uint8_t PIN_BUZZER = 27;
+const uint8_t PIN_POT = 34;
+const uint16_t TOM[4] = {262, 330, 392, 523};
+
+static inline void toca(uint16_t f) {
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  ledcWriteTone(PIN_BUZZER, f);
+#else
+  ledcWriteTone(0, f);
+#endif
+}
+
+void setup() {
+  Serial.begin(115200);
+  for (uint8_t i = 0; i < 4; i++) pinMode(PIN_LED[i], OUTPUT);
+  for (uint8_t i = 0; i < 5; i++) pinMode(PIN_BOTAO[i], INPUT_PULLUP);
+#if defined(ESP_ARDUINO_VERSION_MAJOR) && (ESP_ARDUINO_VERSION_MAJOR >= 3)
+  ledcAttach(PIN_BUZZER, 2000, 8);
+#else
+  ledcSetup(0, 2000, 8);
+  ledcAttachPin(PIN_BUZZER, 0);
+#endif
+  toca(0);
+
+  for (uint8_t i = 0; i < 4; i++) {
+    digitalWrite(PIN_LED[i], HIGH);
+    toca(TOM[i]);
+    delay(300);
+    digitalWrite(PIN_LED[i], LOW);
+  }
+  toca(0);
+  Serial.println("Teste de hardware pronto. Aperte os botoes.");
+}
+
+void loop() {
+  static uint8_t anterior = 0xFF;
+  static uint32_t ultimo_pot = 0;
+
+  uint8_t mascara = 0;
+  int cor_apertada = -1;
+  for (uint8_t i = 0; i < 5; i++) {
+    if (digitalRead(PIN_BOTAO[i]) == LOW) {
+      mascara |= (1 << i);
+      if (i < 4 && cor_apertada < 0) cor_apertada = i;
+    }
+  }
+  bool iniciar = mascara & 0x10;
+
+  for (uint8_t i = 0; i < 4; i++) {
+    digitalWrite(PIN_LED[i], (iniciar || i == cor_apertada) ? HIGH : LOW);
+  }
+  toca(cor_apertada >= 0 ? TOM[cor_apertada] : 0);
+
+  if (mascara != anterior) {
+    anterior = mascara;
+    Serial.printf("Vermelho=%d Verde=%d Azul=%d Amarelo=%d Iniciar=%d\n",
+                  (mascara >> 0) & 1, (mascara >> 1) & 1, (mascara >> 2) & 1,
+                  (mascara >> 3) & 1, (mascara >> 4) & 1);
+  }
+  if (millis() - ultimo_pot > 500) {
+    ultimo_pot = millis();
+    Serial.printf("Potenciometro (0..4095): %d\n", analogRead(PIN_POT));
+  }
+}
