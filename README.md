@@ -1,5 +1,6 @@
-Jogo da memória **Genius** (Simon) feito com uma **ESP32**, 4 LEDs, 5 botões, um buzzer e um potenciômetro, montado em protoboard.
-Trabalho final de **Princípios de Eletrônica** (Engenharia de Computação, UFOP).
+Jogo da memória **Genius** feito com uma **ESP32**.
+
+## Trabalho final da matéria de **Princípios de Eletrônica** (Engenharia de Computação, UFOP).
 
 O jogo foi escrito como se fosse um **circuito digital**: o código usa operações booleanas bit a bit para imitar codificador, decodificador, multiplexador, comparador, somador, flip-flops, registradores, contadores, LFSR, máquina de estados e memória.
 
@@ -23,3 +24,16 @@ O potenciômetro controla a velocidade com que as cores são mostradas (vale a p
 - 1 potenciômetro de 10 kΩ
 - 5 resistores de 220 Ω (4 LEDs + buzzer)
 - 14 jumpers macho-fêmea e 6 macho-macho
+
+## Autores
+
+- Heleana Nogueira Damasceno
+
+## Professor auxiliar
+
+-  Igor Dias Neto de Souza
+
+## Instituição
+
+Universidade Federal de Ouro Preto, campus João Monlevade.
+João Monlevade, MG, 35931-008, Brasil
